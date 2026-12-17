@@ -37,6 +37,8 @@ window.addEventListener('message', event => {
   if (data?.type === 'geopilot:earth:ready') {
     state.earthReady = true;
     flushEarthMessages();
+  } else if (data?.type === 'geopilot:earth:error') {
+    toast(`矢量加载失败：${data.reason || ''}`, 4000);
   } else if (data?.type === 'geopilot:earth:failed') {
     toast('数字地球初始化失败：' + (data.reason || ''));
   }
@@ -121,13 +123,13 @@ function renderDirRow(entry) {
 
 function renderTifRow(entry) {
   const row = document.createElement('div');
-  row.className = 'tree-row tif';
-  row.innerHTML = `<span class="icon">▦</span><span class="name"></span>`;
+  row.className = 'tree-row ' + (entry.isVector ? 'vec' : 'tif');
+  row.innerHTML = `<span class="icon">${entry.isVector ? '◆' : '▦'}</span><span class="name"></span>`;
   row.querySelector('.name').textContent = entry.name;
   row.title = entry.path;
-  row.addEventListener('dblclick', () => addToEarth(entry.path, entry.name));
+  row.addEventListener('dblclick', () => openFile(entry.path, entry.name));
   row.addEventListener('click', () => {
-    document.querySelectorAll('.tree-row.tif').forEach(item => item.style.background = '');
+    document.querySelectorAll('.tree-row.tif, .tree-row.vec').forEach(item => item.style.background = '');
     row.style.background = 'var(--panel-2)';
   });
   return row;
@@ -171,6 +173,46 @@ function cssEscape(value) {
 }
 
 // ---------- layers ----------
+
+function isVectorPath(path) {
+  return /\.(geojson|json|kml)$/i.test(path);
+}
+
+function openFile(path, title) {
+  return isVectorPath(path) ? addVectorToEarth(path, title) : addToEarth(path, title);
+}
+
+async function addVectorToEarth(path, title) {
+  const name = title || basename(path);
+  toast(`正在打开：${name}`);
+  try {
+    const raw = await invoke('read_text_file', { path });
+    const isKml = /\.kml$/i.test(path);
+    const payload = isKml ? raw : JSON.parse(raw);
+    const id = `layer_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    const layer = {
+      id,
+      path,
+      title: name,
+      visible: true,
+      kind: 'vector',
+      cogReady: true,
+    };
+    state.layers.push(layer);
+    postEarth({
+      type: 'geopilot:earth:vector',
+      id,
+      kind: isKml ? 'kml' : 'geojson',
+      text: isKml ? payload : null,
+      data: isKml ? null : payload,
+      title: name,
+    });
+    renderLayers();
+    toast(`已上图：${name}`);
+  } catch (error) {
+    toast(`矢量加载失败：${error?.message || String(error)}`, 4000);
+  }
+}
 
 async function addToEarth(path, title) {
   const name = title || basename(path);
@@ -358,7 +400,7 @@ function renderLayers() {
 async function pickTif() {
   try {
     const path = await invoke('pick_tif');
-    if (path) await addToEarth(path);
+    if (path) await openFile(path);
   } catch (error) {
     toast(error?.message || String(error));
   }
@@ -379,12 +421,12 @@ function initDragDrop() {
       const kind = payload.event || payload.type;
       const paths = payload.paths || [];
       if (kind === 'drop' || kind === 'dropped') {
-        const tiffs = paths.filter(path => /\.tiff?$/i.test(path));
-        if (!tiffs.length && paths.length) {
-          toast('仅支持 GeoTIFF（.tif / .tiff）文件');
+        const supported = paths.filter(path => /\.(tiff?|geojson|json|kml)$/i.test(path));
+        if (!supported.length && paths.length) {
+          toast('支持 GeoTIFF（.tif/.tiff）与矢量（.geojson/.json/.kml）文件');
           return;
         }
-        for (const path of tiffs) addToEarth(path);
+        for (const path of supported) openFile(path);
       }
     });
   } catch (_) { /* drag & drop is optional */ }

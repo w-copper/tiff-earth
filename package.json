@@ -1,7 +1,7 @@
 {
   "name": "tiff-earth",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "scripts": {
     "native": "cmake --build native/build --config Release",
     "native:configure": "cmake -S native -B native/build",

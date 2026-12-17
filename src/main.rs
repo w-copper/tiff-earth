@@ -287,11 +287,40 @@ async fn pick_tif(app: AppHandle) -> Result<Option<String>, String> {
         app.dialog()
             .file()
             .add_filter("GeoTIFF", &["tif", "tiff"])
+            .add_filter("矢量数据", &["geojson", "json", "kml"])
             .blocking_pick_file()
             .map(|path| path.to_string())
     })
     .await
     .map_err(|err| err.to_string())?)
+}
+
+const MAX_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
+
+#[tauri::command]
+async fn read_text_file(path: String, app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|err| err.to_string())?
+            .clone();
+        let candidate = PathBuf::from(&path);
+        let resolved = if settings.root_dirs.is_empty() {
+            candidate.canonicalize().map_err(|err| err.to_string())?
+        } else {
+            under_any_root(&settings.root_dirs, &candidate)
+                .ok_or_else(|| "路径超出根目录范围".to_string())?
+        };
+        let size = fs::metadata(&resolved).map_err(|err| err.to_string())?.len();
+        if size > MAX_VECTOR_BYTES {
+            return Err(format!("文件过大（{} MB），上限 512 MB", size / 1024 / 1024));
+        }
+        fs::read_to_string(&resolved).map_err(|err| format!("读取失败：{err}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -311,11 +340,17 @@ struct DirEntry {
     path: String,
     is_dir: bool,
     is_tif: bool,
+    is_vector: bool,
 }
 
 fn is_tif_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".tif") || lower.ends_with(".tiff")
+}
+
+fn is_vector_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".geojson") || lower.ends_with(".json") || lower.ends_with(".kml")
 }
 
 fn under_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -364,10 +399,17 @@ async fn list_dir(path: Option<String>, app: AppHandle) -> Result<Vec<DirEntry>,
             let Ok(file_type) = entry.file_type() else { continue };
             let is_dir = file_type.is_dir();
             let is_tif = !is_dir && is_tif_name(&name);
-            if !is_dir && !is_tif {
+            let is_vector = !is_dir && is_vector_name(&name);
+            if !is_dir && !is_tif && !is_vector {
                 continue;
             }
-            let item = DirEntry { name: name.clone(), path: entry.path().to_string_lossy().to_string(), is_dir, is_tif };
+            let item = DirEntry {
+                name: name.clone(),
+                path: entry.path().to_string_lossy().to_string(),
+                is_dir,
+                is_tif,
+                is_vector,
+            };
             if is_dir {
                 dirs.push(item);
             } else {
@@ -437,6 +479,7 @@ fn main() {
             pick_tif,
             pick_root_folder,
             list_dir,
+            read_text_file,
             get_settings,
             set_settings
         ])

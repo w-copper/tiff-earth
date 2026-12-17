@@ -89,6 +89,27 @@ function addLocalLayer(data) {
   return id;
 }
 
+function addVectorLayer(data) {
+  const id = data.id || `layer_${Date.now()}`;
+  if (localLayers.has(id)) return id;
+  const onLoaded = source => {
+    viewer.dataSources.add(source);
+    localLayers.set(id, { kind: 'vector', source });
+    window.parent.postMessage({ type: 'geopilot:earth:added', id }, '*');
+    if (data.fly !== false) {
+      viewer.flyTo(source, { duration: 1.2 }).catch(() => {});
+    }
+  };
+  const promise = data.kind === 'kml'
+    ? Cesium.KmlDataSource.load(data.text, { camera: viewer.scene.camera, canvas: viewer.scene.canvas })
+    : Cesium.GeoJsonDataSource.load(data.data, { clampToGround: true });
+  promise.then(onLoaded).catch(error => {
+    console.warn('vector load failed', error);
+    window.parent.postMessage({ type: 'geopilot:earth:error', reason: String(error && error.message ? error.message : error) }, '*');
+  });
+  return id;
+}
+
 function setLayerVisible(id, visible) {
   const entry = localLayers.get(id);
   if (!entry) return;
@@ -114,7 +135,7 @@ function removeLocalLayer(id) {
 function fitAllLocalLayers() {
   const bounds = [];
   for (const entry of localLayers.values()) {
-    if (entry.kind === 'geojson' && entry.source && entry.source.entities) {
+    if ((entry.kind === 'geojson' || entry.kind === 'vector') && entry.source && entry.source.entities) {
       try {
         const b = entry.source.entities.computeBoundingSphere();
         if (b) bounds.push(b);
@@ -144,6 +165,10 @@ function onViewerReady() {
         const [w,s,e,n] = data.bounds;
         viewer.camera.flyTo({destination: Cesium.Rectangle.fromDegrees(w,s,e,n), duration: 1.2});
       }
+      return;
+    }
+    if (data?.type === 'geopilot:earth:vector') {
+      addVectorLayer(data);
       return;
     }
     if (data?.type === 'geopilot:earth:visibility') {
@@ -209,6 +234,7 @@ window.__earthDebug = () => {
     layers: localLayers.size,
     imagery: viewer ? viewer.imageryLayers.length : -1,
     imageryUrls,
+    dataSources: viewer ? viewer.dataSources.length : -1,
     cameraHeight: viewer ? Math.round(viewer.camera.positionCartographic.height) : -1,
   };
 };
