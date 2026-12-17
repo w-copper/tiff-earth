@@ -130,26 +130,6 @@ function clearAllLocalLayers() {
   for (const id of [...localLayers.keys()]) removeLocalLayer(id);
 }
 
-async function loadTiles(url){
-  if(!url) return;
-  const tileset = await Cesium.Cesium3DTileset.fromUrl(url);
-  viewer.scene.primitives.add(tileset);
-  viewer.flyTo(tileset, {duration: 1.2});
-}
-async function loadGeoJson(url){
-  if(!url) return;
-  const source = await Cesium.GeoJsonDataSource.load(url, {clampToGround: true});
-  viewer.dataSources.add(source);
-  viewer.flyTo(source, {duration: 1.2});
-}
-async function loadLocalGeoJson(file){
-  const text = await file.text();
-  const source = await Cesium.GeoJsonDataSource.load(JSON.parse(text), {clampToGround: true});
-  viewer.dataSources.add(source);
-  viewer.flyTo(source, {duration: 1.2});
-}
-const $ = (selector, root = document) => root.querySelector(selector);
-
 function onViewerReady() {
   window.addEventListener('message', event => {
     const data = event.data;
@@ -182,27 +162,14 @@ function onViewerReady() {
       clearAllLocalLayers();
       return;
     }
+    if (data?.type === 'geopilot:earth:order' && Array.isArray(data.ids)) {
+      for (const id of data.ids) {
+        const entry = localLayers.get(id);
+        if (entry && entry.kind === 'raster') viewer.imageryLayers.raise(entry.layer);
+      }
+      return;
+    }
   });
-  try {
-    $('#load-url').onclick = async () => {
-      const url = $('#earth-url').value.trim();
-      if(!url) return;
-      try { /\.(geojson|json)(\?.*)?$/i.test(url) ? await loadGeoJson(url) : await loadTiles(url); }
-      catch(error) { alert('加载失败：' + error.message); }
-    };
-    $('#load-file').onclick = () => $('#earth-file').click();
-    $('#earth-file').onchange = async event => { const file = event.target.files[0]; if(file) { try { await loadLocalGeoJson(file); } catch(error) { alert('加载失败：' + error.message); } } };
-    $('#fly-shandong').onclick = flyShandong;
-    $('#clear-layers').onclick = () => {
-      clearAllLocalLayers();
-      viewer.dataSources.removeAll();
-      viewer.scene.primitives.removeAll();
-      const hint = $('#earth-hint-text');
-      if(hint) hint.textContent = 'Cesium · Digital Earth · 支持 3D Tiles、GeoJSON 与本地 GDAL 栅格叠加';
-    };
-  } catch (error) {
-    console.warn('earth toolbar wiring failed', error);
-  }
   flyShandong();
   postReady(true);
 }
@@ -229,9 +196,19 @@ function onViewerReady() {
   attempt();
 })();
 
-window.__earthDebug = () => ({
-  viewer: !!viewer,
-  layers: localLayers.size,
-  imagery: viewer ? viewer.imageryLayers.length : -1,
-  cameraHeight: viewer ? Math.round(viewer.camera.positionCartographic.height) : -1,
-});
+window.__earthDebug = () => {
+  const imageryUrls = [];
+  if (viewer) {
+    for (let i = 0; i < viewer.imageryLayers.length; i += 1) {
+      const provider = viewer.imageryLayers.get(i).imageryProvider;
+      imageryUrls.push(provider && provider.url ? String(provider.url).slice(0, 60) : '');
+    }
+  }
+  return {
+    viewer: !!viewer,
+    layers: localLayers.size,
+    imagery: viewer ? viewer.imageryLayers.length : -1,
+    imageryUrls,
+    cameraHeight: viewer ? Math.round(viewer.camera.positionCartographic.height) : -1,
+  };
+};

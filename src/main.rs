@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 const TARGET_TRIPLE: &str = "x86_64-pc-windows-msvc";
 const SIDECAR_NAME: &str = "tiff-earth-tiles";
 const DEFAULT_GDAL_BIN: &str = "D:/ChatGPT/rsemb-fm-local/env/Library/bin";
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 struct TileServerEntry {
     child: Child,
@@ -22,14 +24,14 @@ struct TileServerEntry {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
-    root_dir: Option<String>,
+    root_dirs: Vec<String>,
     tiles_exe: Option<String>,
     gdal_bin: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { root_dir: None, tiles_exe: None, gdal_bin: None }
+        Self { root_dirs: Vec::new(), tiles_exe: None, gdal_bin: None }
     }
 }
 
@@ -59,6 +61,7 @@ fn load_settings(app: &AppHandle) -> Settings {
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SettingsWire {
+    root_dirs: Vec<String>,
     root_dir: Option<String>,
     tiles_exe: Option<String>,
     gdal_bin: Option<String>,
@@ -67,14 +70,19 @@ struct SettingsWire {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsOut<'a> {
-    root_dir: Option<&'a str>,
+    root_dirs: &'a [String],
     tiles_exe: Option<&'a str>,
     gdal_bin: Option<&'a str>,
 }
 
 impl Settings {
     fn from_wire(wire: SettingsWire) -> Self {
-        Self { root_dir: wire.root_dir, tiles_exe: wire.tiles_exe, gdal_bin: wire.gdal_bin }
+        let root_dirs = if wire.root_dirs.is_empty() {
+            wire.root_dir.into_iter().collect()
+        } else {
+            wire.root_dirs
+        };
+        Self { root_dirs, tiles_exe: wire.tiles_exe, gdal_bin: wire.gdal_bin }
     }
 }
 
@@ -84,7 +92,7 @@ fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     let raw = serde_json::to_string_pretty(&SettingsOut {
-        root_dir: settings.root_dir.as_deref(),
+        root_dirs: &settings.root_dirs,
         tiles_exe: settings.tiles_exe.as_deref(),
         gdal_bin: settings.gdal_bin.as_deref(),
     })
@@ -166,6 +174,9 @@ async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, Strin
             .arg("0")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The sidecar is a console executable: DETACHED_PROCESS keeps Windows
+        // from opening a console window (or spawning a conhost) for it.
+        command.creation_flags(DETACHED_PROCESS);
         // Prefer the bundled GDAL runtime shipped next to the app (gdal-dist);
         // fall back to the configured bin dir (dev machines with a conda env).
         let bundled_gdal = std::env::current_exe()
@@ -317,6 +328,15 @@ fn under_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
     }
 }
 
+fn under_any_root(roots: &[String], candidate: &Path) -> Option<PathBuf> {
+    for root in roots {
+        if let Some(path) = under_root(Path::new(root), candidate) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[tauri::command]
 async fn list_dir(path: Option<String>, app: AppHandle) -> Result<Vec<DirEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -326,16 +346,15 @@ async fn list_dir(path: Option<String>, app: AppHandle) -> Result<Vec<DirEntry>,
             .lock()
             .map_err(|err| err.to_string())?
             .clone();
-        let root_text = settings
-            .root_dir
-            .clone()
-            .ok_or_else(|| "尚未设置根目录，请先选择".to_string())?;
-        let root = PathBuf::from(&root_text);
+        if settings.root_dirs.is_empty() {
+            return Err("尚未设置根目录，请先添加".to_string());
+        }
         let target: PathBuf = match path {
-            Some(text) if !text.is_empty() => {
-                under_root(&root, &PathBuf::from(&text)).ok_or_else(|| "路径超出根目录范围".to_string())?
-            }
-            _ => root.canonicalize().map_err(|err| err.to_string())?,
+            Some(text) if !text.is_empty() => under_any_root(&settings.root_dirs, &PathBuf::from(&text))
+                .ok_or_else(|| "路径超出根目录范围".to_string())?,
+            _ => PathBuf::from(&settings.root_dirs[0])
+                .canonicalize()
+                .map_err(|err| err.to_string())?,
         };
         let entries = fs::read_dir(&target).map_err(|err| err.to_string())?;
         let mut dirs: Vec<DirEntry> = Vec::new();
@@ -369,7 +388,7 @@ async fn list_dir(path: Option<String>, app: AppHandle) -> Result<Vec<DirEntry>,
 async fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
     let settings = state.settings.lock().map_err(|err| err.to_string())?.clone();
     serde_json::to_value(SettingsOut {
-        root_dir: settings.root_dir.as_deref(),
+        root_dirs: &settings.root_dirs,
         tiles_exe: settings.tiles_exe.as_deref(),
         gdal_bin: settings.gdal_bin.as_deref(),
     })
@@ -378,15 +397,21 @@ async fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 async fn set_settings(
-    root_dir: Option<String>,
+    root_dirs: Option<Vec<String>>,
     tiles_exe: Option<String>,
     gdal_bin: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let mut current = state.settings.lock().map_err(|err| err.to_string())?;
-    if root_dir.is_some() {
-        current.root_dir = root_dir;
+    if let Some(root_dirs) = root_dirs {
+        let mut seen = std::collections::HashSet::new();
+        current.root_dirs = root_dirs
+            .into_iter()
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .filter(|dir| seen.insert(dir.to_lowercase()))
+            .collect();
     }
     if tiles_exe.is_some() {
         current.tiles_exe = tiles_exe;
@@ -396,7 +421,7 @@ async fn set_settings(
     }
     save_settings(&app, &current)?;
     serde_json::to_value(SettingsOut {
-        root_dir: current.root_dir.as_deref(),
+        root_dirs: &current.root_dirs,
         tiles_exe: current.tiles_exe.as_deref(),
         gdal_bin: current.gdal_bin.as_deref(),
     })

@@ -48,26 +48,65 @@ function basename(path) {
 
 // ---------- file tree ----------
 
+function updateRootLabel() {
+  const roots = state.settings?.rootDirs || [];
+  const label = $('#root-label');
+  label.textContent = roots.length ? `${roots.length} 个根目录` : '';
+  label.title = roots.join('\n');
+}
+
+async function setRoots(next) {
+  state.settings = await invoke('set_settings', { rootDirs: next, tilesExe: null, gdalBin: null });
+  state.expanded.clear();
+  await loadRoot();
+}
+
+async function addRoot() {
+  try {
+    const folder = await invoke('pick_root_folder');
+    if (!folder) return;
+    const roots = state.settings?.rootDirs || [];
+    if (roots.some(root => root.toLowerCase() === folder.toLowerCase())) {
+      toast('该目录已在列表中');
+      return;
+    }
+    await setRoots([...roots, folder]);
+    toast('已添加根目录');
+  } catch (error) {
+    toast(error?.message || String(error));
+  }
+}
+
 async function loadRoot() {
   const tree = $('#tree');
-  if (!state.settings?.rootDir) {
-    tree.innerHTML = `<div class="tree-empty">尚未设置根目录<br>选择一个包含 GeoTIFF 的文件夹<button id="btn-pick-root-2">选择根目录</button></div>`;
-    $('#btn-pick-root-2')?.addEventListener('click', pickRoot);
+  const roots = state.settings?.rootDirs || [];
+  updateRootLabel();
+  if (!roots.length) {
+    tree.innerHTML = `<div class="tree-empty">尚未添加根目录<br>点击右上角「添加根目录」<button id="btn-pick-root-2" class="primary">添加根目录</button></div>`;
+    $('#btn-pick-root-2')?.addEventListener('click', addRoot);
     return;
   }
-  tree.innerHTML = '<div class="tree-empty">加载中…</div>';
-  try {
-    const entries = await invoke('list_dir', { path: null });
-    tree.innerHTML = '';
-    for (const entry of entries) {
-      tree.appendChild(entry.isDir ? renderDirRow(entry) : renderTifRow(entry));
-    }
-    if (!tree.children.length) {
-      tree.innerHTML = '<div class="tree-empty">根目录下没有文件夹或 GeoTIFF</div>';
-    }
-  } catch (error) {
-    tree.innerHTML = `<div class="tree-empty">${error?.message || String(error)}</div>`;
+  tree.innerHTML = '';
+  for (const root of roots) {
+    tree.appendChild(renderRootRow(root));
   }
+}
+
+function renderRootRow(rootPath) {
+  const row = renderDirRow({ name: basename(rootPath), path: rootPath });
+  row.classList.add('root');
+  const remove = document.createElement('button');
+  remove.className = 'root-remove';
+  remove.textContent = '✕';
+  remove.title = '移除该根目录';
+  remove.addEventListener('click', async event => {
+    event.stopPropagation();
+    const roots = state.settings?.rootDirs || [];
+    await setRoots(roots.filter(root => root !== rootPath));
+    toast('已移除根目录');
+  });
+  row.appendChild(remove);
+  return row;
 }
 
 function renderDirRow(entry) {
@@ -163,7 +202,6 @@ async function addToEarth(path, title) {
       title: name,
     });
     renderLayers();
-    $('#empty-state').hidden = true;
     toast(`已上图：${name}${layer.cogReady ? '' : '（后台生成金字塔中）'}`);
     if (!layer.cogReady) startCogPolling(layer);
   } catch (error) {
@@ -199,6 +237,7 @@ function startCogPolling(layer) {
           replace: true,
           fly: false,
         });
+        postEarth({ type: 'geopilot:earth:order', ids: state.layers.map(item => item.id) });
         toast(`${layer.title}：金字塔已生成，影像已切换为清晰版`);
         return;
       }
@@ -242,6 +281,16 @@ function updateCogStatus(layer, text, progress, cssClass) {
   status.className = `cog-status${cssClass ? ' ' + cssClass : ''}`;
 }
 
+function moveLayer(layer, delta) {
+  const from = state.layers.indexOf(layer);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= state.layers.length) return;
+  state.layers.splice(from, 1);
+  state.layers.splice(to, 0, layer);
+  renderLayers();
+  postEarth({ type: 'geopilot:earth:order', ids: state.layers.map(item => item.id) });
+}
+
 function renderLayers() {
   const panel = $('#layers-panel');
   const list = $('#layer-list');
@@ -276,6 +325,19 @@ function renderLayers() {
       status.innerHTML = '<div class="cog-bar"><div class="cog-fill" style="width:0%"></div></div><span class="cog-text">…</span>';
       main.appendChild(status);
     }
+    const index = state.layers.indexOf(layer);
+    const moveUp = document.createElement('button');
+    moveUp.className = 'move';
+    moveUp.textContent = '▲';
+    moveUp.title = '上移一层';
+    moveUp.disabled = index === state.layers.length - 1;
+    moveUp.addEventListener('click', () => moveLayer(layer, 1));
+    const moveDown = document.createElement('button');
+    moveDown.className = 'move';
+    moveDown.textContent = '▼';
+    moveDown.title = '下移一层';
+    moveDown.disabled = index === 0;
+    moveDown.addEventListener('click', () => moveLayer(layer, -1));
     const remove = document.createElement('button');
     remove.className = 'remove';
     remove.textContent = '✕';
@@ -285,29 +347,13 @@ function renderLayers() {
       postEarth({ type: 'geopilot:earth:remove', id: layer.id });
       state.layers = state.layers.filter(item => item !== layer);
       renderLayers();
-      if (!state.layers.length) $('#empty-state').hidden = false;
     });
-    row.append(eye, main, remove);
+    row.append(eye, main, moveUp, moveDown, remove);
     list.appendChild(row);
   }
 }
 
 // ---------- settings & dialogs ----------
-
-async function pickRoot() {
-  try {
-    const folder = await invoke('pick_root_folder');
-    if (!folder) return;
-    state.settings = await invoke('set_settings', { rootDir: folder, tilesExe: null, gdalBin: null });
-    $('#root-label').textContent = folder;
-    $('#root-label').title = folder;
-    state.expanded.clear();
-    await loadRoot();
-    toast('根目录已更新');
-  } catch (error) {
-    toast(error?.message || String(error));
-  }
-}
 
 async function pickTif() {
   try {
@@ -320,10 +366,6 @@ async function pickTif() {
 
 async function initSettings() {
   state.settings = await invoke('get_settings');
-  if (state.settings?.rootDir) {
-    $('#root-label').textContent = state.settings.rootDir;
-    $('#root-label').title = state.settings.rootDir;
-  }
 }
 
 // ---------- drag & drop (Tauri native file drop) ----------
@@ -350,9 +392,8 @@ function initDragDrop() {
 
 // ---------- boot ----------
 
-$('#btn-root').addEventListener('click', pickRoot);
+$('#btn-root').addEventListener('click', addRoot);
 $('#btn-open').addEventListener('click', pickTif);
-$('#btn-open-2').addEventListener('click', pickTif);
 $('#btn-refresh').addEventListener('click', () => { state.expanded.clear(); loadRoot(); });
 $('#btn-clear-layers').addEventListener('click', () => {
   for (const layer of state.layers) {
@@ -361,7 +402,6 @@ $('#btn-clear-layers').addEventListener('click', () => {
   }
   state.layers = [];
   renderLayers();
-  $('#empty-state').hidden = false;
 });
 
 (async () => {

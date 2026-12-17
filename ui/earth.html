@@ -11,13 +11,7 @@
       --text: #0f1115; --muted: #61666d; --faint: #8b9098; --primary: #0f1115;
     }
     html,body,#cesium{width:100%;height:100%;margin:0;overflow:hidden;background:#0b1a2b;font-family:Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
-    .earth-bar{position:absolute;z-index:10;left:12px;right:12px;top:12px;display:flex;gap:6px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:7px;box-shadow:0 6px 20px rgba(15,17,21,0.12)}
-    .earth-bar input{flex:1;min-width:0;border:1px solid var(--line);border-radius:6px;padding:8px 9px;font-size:11px;background:var(--panel-2);color:var(--text)}
-    .earth-bar button{border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:10px;background:var(--panel);color:var(--muted);white-space:nowrap}
-    .earth-bar button:hover{background:var(--panel-2);color:var(--text)}
-    .earth-bar button.primary{background:var(--primary);border-color:var(--primary);color:#fff}
     .earth-hint{position:absolute;z-index:10;left:12px;bottom:12px;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:7px 10px;font-size:9px;color:var(--muted)}
-    .earth-file{display:none}
     #earth-fallback{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:#0b1a2b;color:#dbe4ee;z-index:5;text-align:center;padding:20px}
     #earth-fallback[hidden]{display:none}
     #earth-fallback b{font-size:13px}
@@ -29,14 +23,6 @@
 <body>
   <div id="cesium"></div>
   <div id="earth-fallback" hidden><b>数字地球初始化失败</b><small id="earth-fallback-reason">WebGL 不可用或被浏览器拦截</small></div>
-  <div class="earth-bar">
-    <input id="earth-url" placeholder="3D Tiles / GeoJSON URL">
-    <button id="load-url" class="primary">加载 URL</button>
-    <button id="load-file">本地矢量</button>
-    <button id="fly-shandong">定位山东</button>
-    <button id="clear-layers" title="清空图层">✕</button>
-    <input class="earth-file" id="earth-file" type="file" accept=".geojson,.json">
-  </div>
   <div class="earth-hint" id="earth-hint-text">Cesium · Digital Earth · 支持 3D Tiles、GeoJSON 与本地 GDAL 栅格叠加</div>
   <script src="earth.js"></script>
 </body>
