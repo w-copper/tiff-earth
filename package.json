@@ -1,0 +1,14 @@
+{
+  "name": "tiff-earth",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "native": "cmake --build native/build --config Release",
+    "native:configure": "cmake -S native -B native/build",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
