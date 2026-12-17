@@ -8,7 +8,8 @@ Rust + Tauri 2 壳，内置 C++（GDAL）瓦片服务，Cesium 渲染。**无需
 
 - 打开 / 双击任意 GeoTIFF（含大文件），立即显示模糊预览，后台生成 COG 金字塔，完成后自动切换清晰影像
 - 实时进度条（快速预览 → 全量构建 → 就绪）
-- 多图层叠加、显隐、移除、定位
+- 多图层叠加、显隐、移除、排序、定位
+- 矢量数据：SHP / GeoPackage / CSV / GeoJSON / KML / GML 等，与栅格相同的双击加载逻辑（内置 GDAL 自动转为 WGS84 GeoJSON）
 - 本地文件树浏览，一键添加图层
 - 底图（ArcGIS World Imagery）+ 本地栅格叠加
 - COG / 瓦片缓存复用，二次打开秒开

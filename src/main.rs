@@ -139,6 +139,45 @@ fn log_dir(app: &AppHandle) -> PathBuf {
     app_data_dir(app).join("logs")
 }
 
+fn prepare_sidecar_command(settings: &Settings, app: &AppHandle, exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    // Prefer the bundled GDAL runtime shipped next to the app (gdal-dist);
+    // fall back to the configured bin dir (dev machines with a conda env).
+    let bundled_gdal = std::env::current_exe()
+        .ok()
+        .and_then(|exe_path| exe_path.parent().map(|dir| dir.join("gdal-dist")))
+        .filter(|dist| dist.join("gdal.dll").exists());
+    let gdal_bin = settings
+        .gdal_bin
+        .clone()
+        .unwrap_or_else(|| DEFAULT_GDAL_BIN.to_string());
+    let mut path_parts: Vec<String> = Vec::new();
+    if let Some(dist) = bundled_gdal.as_ref() {
+        path_parts.push(dist.to_string_lossy().to_string());
+    }
+    if !gdal_bin.is_empty() {
+        path_parts.push(gdal_bin);
+    }
+    path_parts.push(std::env::var("PATH").unwrap_or_default());
+    command.env("PATH", path_parts.join(";"));
+    if let Some(dist) = bundled_gdal.as_ref() {
+        let proj_data = dist.join("share").join("proj");
+        let gdal_data = dist.join("share").join("gdal");
+        if proj_data.exists() {
+            command.env("PROJ_DATA", &proj_data);
+            command.env("PROJ_LIB", &proj_data);
+        }
+        if gdal_data.exists() {
+            command.env("GDAL_DATA", &gdal_data);
+        }
+    }
+    // The sidecar is a console executable: DETACHED_PROCESS keeps Windows
+    // from opening a console window (or spawning a conhost) for it.
+    command.creation_flags(DETACHED_PROCESS);
+    let _ = app;
+    command
+}
+
 #[tauri::command]
 async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -160,11 +199,7 @@ async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, Strin
         }
         let settings = load_settings(&app);
         let exe = resolve_tiles_exe(&settings)?;
-        let gdal_bin = settings
-            .gdal_bin
-            .clone()
-            .unwrap_or_else(|| DEFAULT_GDAL_BIN.to_string());
-        let mut command = Command::new(&exe);
+        let mut command = prepare_sidecar_command(&settings, &app, &exe);
         command
             .arg("--source")
             .arg(&source)
@@ -174,35 +209,6 @@ async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, Strin
             .arg("0")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The sidecar is a console executable: DETACHED_PROCESS keeps Windows
-        // from opening a console window (or spawning a conhost) for it.
-        command.creation_flags(DETACHED_PROCESS);
-        // Prefer the bundled GDAL runtime shipped next to the app (gdal-dist);
-        // fall back to the configured bin dir (dev machines with a conda env).
-        let bundled_gdal = std::env::current_exe()
-            .ok()
-            .and_then(|exe_path| exe_path.parent().map(|dir| dir.join("gdal-dist")))
-            .filter(|dist| dist.join("gdal.dll").exists());
-        let mut path_parts: Vec<String> = Vec::new();
-        if let Some(dist) = bundled_gdal.as_ref() {
-            path_parts.push(dist.to_string_lossy().to_string());
-        }
-        if !gdal_bin.is_empty() {
-            path_parts.push(gdal_bin.clone());
-        }
-        path_parts.push(std::env::var("PATH").unwrap_or_default());
-        command.env("PATH", path_parts.join(";"));
-        if let Some(dist) = bundled_gdal.as_ref() {
-            let proj_data = dist.join("share").join("proj");
-            let gdal_data = dist.join("share").join("gdal");
-            if proj_data.exists() {
-                command.env("PROJ_DATA", &proj_data);
-                command.env("PROJ_LIB", &proj_data);
-            }
-            if gdal_data.exists() {
-                command.env("GDAL_DATA", &gdal_data);
-            }
-        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("瓦片服务启动失败：{err}"))?;
@@ -287,7 +293,7 @@ async fn pick_tif(app: AppHandle) -> Result<Option<String>, String> {
         app.dialog()
             .file()
             .add_filter("GeoTIFF", &["tif", "tiff"])
-            .add_filter("矢量数据", &["geojson", "json", "kml"])
+            .add_filter("矢量数据", &["geojson", "json", "kml", "shp", "csv", "gpkg", "gml"])
             .blocking_pick_file()
             .map(|path| path.to_string())
     })
@@ -350,7 +356,11 @@ fn is_tif_name(name: &str) -> bool {
 
 fn is_vector_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.ends_with(".geojson") || lower.ends_with(".json") || lower.ends_with(".kml")
+    [
+        ".geojson", ".json", ".kml", ".shp", ".csv", ".gpkg", ".gml", ".tab", ".mvt",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 fn under_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -427,6 +437,73 @@ async fn list_dir(path: Option<String>, app: AppHandle) -> Result<Vec<DirEntry>,
 }
 
 #[tauri::command]
+async fn load_vector(path: String, app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings.lock().map_err(|err| err.to_string())?.clone();
+        let candidate = PathBuf::from(&path);
+        let resolved = if settings.root_dirs.is_empty() {
+            candidate.canonicalize().map_err(|err| err.to_string())?
+        } else {
+            under_any_root(&settings.root_dirs, &candidate)
+                .ok_or_else(|| "路径超出根目录范围".to_string())?
+        };
+        let metadata = fs::metadata(&resolved).map_err(|err| err.to_string())?;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        resolved.to_string_lossy().to_lowercase().hash(&mut hasher);
+        metadata.len().hash(&mut hasher);
+        if let Ok(modified) = metadata.modified() {
+            if let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) {
+                age.as_secs().hash(&mut hasher);
+            }
+        }
+        let key = format!("{:016x}", hasher.finish());
+        let cache_dir = app_data_dir(&app).join("cache").join("vector");
+        fs::create_dir_all(&cache_dir).map_err(|err| err.to_string())?;
+        let target = cache_dir.join(format!("{key}.geojson"));
+        if !target.exists() {
+            let exe = resolve_tiles_exe(&settings)?;
+            let mut command = prepare_sidecar_command(&settings, &app, &exe);
+            command
+                .arg("--export-vector")
+                .arg(&resolved)
+                .arg("--out")
+                .arg(&target)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = command
+                .output()
+                .map_err(|err| format!("矢量转换启动失败：{err}"))?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let first_line = stdout.lines().next().unwrap_or("").trim();
+            if first_line.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let tail = stderr.lines().last().unwrap_or("").trim();
+                return Err(format!(
+                    "矢量转换失败{}",
+                    if tail.is_empty() { String::new() } else { format!("：{tail}") }
+                ));
+            }
+            let payload: Value = serde_json::from_str(first_line)
+                .map_err(|err| format!("矢量转换返回无效数据：{err}"))?;
+            if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+                let _ = fs::remove_file(&target);
+                return Err(payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("矢量转换失败")
+                    .to_string());
+            }
+        }
+        let text = fs::read_to_string(&target).map_err(|err| err.to_string())?;
+        serde_json::from_str(&text).map_err(|err| format!("转换结果解析失败：{err}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
     let settings = state.settings.lock().map_err(|err| err.to_string())?.clone();
     serde_json::to_value(SettingsOut {
@@ -480,6 +557,7 @@ fn main() {
             pick_root_folder,
             list_dir,
             read_text_file,
+            load_vector,
             get_settings,
             set_settings
         ])

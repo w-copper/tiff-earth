@@ -174,8 +174,11 @@ function cssEscape(value) {
 
 // ---------- layers ----------
 
+const DIRECT_VECTOR = /\.(geojson|json|kml)$/i;
+const CONVERT_VECTOR = /\.(shp|csv|gpkg|gml|tab|mvt)$/i;
+
 function isVectorPath(path) {
-  return /\.(geojson|json|kml)$/i.test(path);
+  return DIRECT_VECTOR.test(path) || CONVERT_VECTOR.test(path);
 }
 
 function openFile(path, title) {
@@ -186,9 +189,15 @@ async function addVectorToEarth(path, title) {
   const name = title || basename(path);
   toast(`正在打开：${name}`);
   try {
-    const raw = await invoke('read_text_file', { path });
     const isKml = /\.kml$/i.test(path);
-    const payload = isKml ? raw : JSON.parse(raw);
+    let payload;
+    if (DIRECT_VECTOR.test(path)) {
+      const raw = await invoke('read_text_file', { path });
+      payload = isKml ? raw : JSON.parse(raw);
+    } else {
+      // shp/csv/gpkg/... are converted to WGS84 GeoJSON by the GDAL sidecar.
+      payload = await invoke('load_vector', { path });
+    }
     const id = `layer_${Date.now()}_${Math.random().toString(16).slice(2)}`;
     const layer = {
       id,
@@ -421,9 +430,9 @@ function initDragDrop() {
       const kind = payload.event || payload.type;
       const paths = payload.paths || [];
       if (kind === 'drop' || kind === 'dropped') {
-        const supported = paths.filter(path => /\.(tiff?|geojson|json|kml)$/i.test(path));
+        const supported = paths.filter(path => /\.(tiff?|geojson|json|kml|shp|csv|gpkg|gml|tab|mvt)$/i.test(path));
         if (!supported.length && paths.length) {
-          toast('支持 GeoTIFF（.tif/.tiff）与矢量（.geojson/.json/.kml）文件');
+          toast('支持 GeoTIFF（.tif/.tiff）与矢量（SHP/GPKG/CSV/GeoJSON/KML/GML 等）');
           return;
         }
         for (const path of supported) openFile(path);

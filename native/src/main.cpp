@@ -5,16 +5,22 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "cpl_conv.h"
+#include "cpl_error.h"
+#include "cpl_string.h"
 #include "gdal.h"
+#include "gdal_utils.h"
 #include "httplib.h"
 #include "nlohmann/json.hpp"
+#include "ogr_api.h"
 
 #include "raster_service.hpp"
 
@@ -39,6 +45,129 @@ std::string wide_to_utf8(const std::wstring& value) {
     (void)value;
     return std::string();
 #endif
+}
+
+// Converts any OGR-readable vector source (Shapefile / GeoPackage / CSV /
+// KML / ...) into a single WGS84 GeoJSON FeatureCollection written to --out.
+// Multiple input layers are merged. Used by the Tauri shell through the
+// load_vector command; no HTTP server is started in this mode.
+int export_vector(const std::map<std::string, std::string>& options) {
+    const auto source_arg = options.find("--export-vector");
+    const auto out_arg = options.find("--out");
+    if (source_arg == options.end() || out_arg == options.end()) {
+        throw std::runtime_error("usage: tiff-earth-tiles --export-vector <source> --out <geojson>");
+    }
+    const std::string source = source_arg->second;
+    const std::string destination = out_arg->second;
+
+    GDALAllRegister();
+    char** open_options = nullptr;
+    open_options = CSLSetNameValue(open_options, "X_POSSIBLE_NAMES", "lon,longitude,x");
+    open_options = CSLSetNameValue(open_options, "Y_POSSIBLE_NAMES", "lat,latitude,y");
+    GDALDatasetH dataset =
+        GDALOpenEx(source.c_str(), GDAL_OF_VECTOR | GDAL_OF_READONLY, nullptr, open_options, nullptr);
+    CSLDestroy(open_options);
+    if (dataset == nullptr) {
+        const std::string detail = CPLGetLastErrorMsg();
+        throw std::runtime_error(std::string("无法打开矢量文件") +
+                                 (detail.empty() ? "（文件不存在或格式不受支持）" : "：" + detail));
+    }
+    const int layer_count = GDALDatasetGetLayerCount(dataset);
+    if (layer_count <= 0) {
+        GDALClose(dataset);
+        throw std::runtime_error("文件中没有矢量图层");
+    }
+
+    nlohmann::json merged = {{"type", "FeatureCollection"}, {"features", nlohmann::json::array()}};
+    long long total_features = 0;
+    long long geometry_features = 0;
+    for (int index = 0; index < layer_count; ++index) {
+        OGRLayerH layer = GDALDatasetGetLayer(dataset, index);
+        if (layer == nullptr) {
+            continue;
+        }
+        std::string layer_name = OGR_L_GetName(layer);
+        std::string escaped_name;
+        for (const char ch : layer_name) {
+            if (ch == '"') {
+                escaped_name += "\"\"";
+            } else {
+                escaped_name += ch;
+            }
+        }
+        const std::string temporary =
+            destination + ".layer" + std::to_string(index) + ".tmp.geojson";
+        std::vector<std::string> arguments = {
+            "-f", "GeoJSON", "-t_srs", "EPSG:4326", "-lco", "RFC7946=YES",
+            "-lco", "COORDINATE_PRECISION=7",
+        };
+        // CSV and other geometry-only sources carry no CRS: assume WGS84 so
+        // -t_srs does not fail with "cannot transform" for lon/lat columns.
+        if (OGR_L_GetSpatialRef(layer) == nullptr) {
+            arguments.push_back("-a_srs");
+            arguments.push_back("EPSG:4326");
+        }
+        // Restrict to this layer only when the source has several of them;
+        // single-layer sources translate as-is (SQL is fragile with odd names).
+        if (layer_count > 1) {
+            arguments.push_back("-sql");
+            arguments.push_back("SELECT * FROM \"" + escaped_name + "\"");
+        }
+        std::vector<char*> argv;
+        argv.reserve(arguments.size() + 1);
+        for (auto& argument : arguments) {
+            argv.push_back(const_cast<char*>(argument.c_str()));
+        }
+        argv.push_back(nullptr);
+        GDALVectorTranslateOptions* translate_options = GDALVectorTranslateOptionsNew(argv.data(), nullptr);
+        CPLErrorReset();
+        GDALDatasetH translated =
+            GDALVectorTranslate(temporary.c_str(), nullptr, 1, &dataset, translate_options, nullptr);
+        GDALVectorTranslateOptionsFree(translate_options);
+        if (translated == nullptr) {
+            GDALClose(dataset);
+            throw std::runtime_error(std::string("矢量转换失败：") + CPLGetLastErrorMsg());
+        }
+        GDALClose(translated);
+
+        std::ifstream stream(temporary, std::ios::binary);
+        nlohmann::json layer_json = nlohmann::json::parse(stream, nullptr, false);
+        stream.close();
+        std::remove(temporary.c_str());
+        if (layer_json.is_discarded()) {
+            GDALClose(dataset);
+            throw std::runtime_error("矢量转换结果解析失败");
+        }
+        if (layer_json.contains("features") && layer_json["features"].is_array()) {
+            for (auto& feature : layer_json["features"]) {
+                ++total_features;
+                if (feature.contains("geometry") && !feature["geometry"].is_null()) {
+                    ++geometry_features;
+                }
+                merged["features"].push_back(feature);
+            }
+        }
+    }
+    GDALClose(dataset);
+    if (total_features == 0) {
+        throw std::runtime_error("图层中没有要素数据");
+    }
+    if (geometry_features == 0) {
+        throw std::runtime_error("未识别到几何坐标（CSV 需要 lon/lat 或 x/y 列）");
+    }
+
+    std::ofstream output(destination, std::ios::binary);
+    if (!output) {
+        throw std::runtime_error("无法写入转换结果：" + destination);
+    }
+    output << merged.dump();
+    output.close();
+    nlohmann::json payload = {
+        {"ok", true}, {"path", destination}, {"layers", layer_count}, {"features", total_features},
+    };
+    std::cout << payload.dump() << "\n";
+    std::cout.flush();
+    return 0;
 }
 
 int serve(const std::map<std::string, std::string>& options) {
@@ -134,6 +263,9 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     try {
+        if (options.count("--export-vector") > 0) {
+            return export_vector(options);
+        }
         return serve(options);
     } catch (const std::exception& error) {
         nlohmann::json payload = {{"ok", false}, {"error", error.what()}, {"type", "RuntimeError"}};
@@ -157,6 +289,9 @@ int main(int argc, char** argv) {
         }
     }
     try {
+        if (options.count("--export-vector") > 0) {
+            return export_vector(options);
+        }
         return serve(options);
     } catch (const std::exception& error) {
         nlohmann::json payload = {{"ok", false}, {"error", error.what()}, {"type", "RuntimeError"}};
