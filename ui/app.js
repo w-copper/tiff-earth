@@ -235,12 +235,16 @@ async function addToEarth(path, title) {
       path,
       title: name,
       visible: true,
+      kind: 'raster',
       bounds: meta.bounds,
       maxZoom: meta.max_zoom,
       tileUrl: meta.tile_url,
       baseUrl: meta.base_url,
       cogReady: meta.cog_ready === true,
       version: 0,
+      bandCount: Number(meta.band_count) || 0,
+      bandDescriptions: Array.isArray(meta.band_descriptions) ? meta.band_descriptions : [],
+      render: meta.render || null,
     };
     state.layers.push(layer);
     postEarth({
@@ -377,6 +381,11 @@ function renderLayers() {
       main.appendChild(status);
     }
     const index = state.layers.indexOf(layer);
+    const gear = document.createElement('button');
+    gear.className = 'gear';
+    gear.textContent = '⚙';
+    gear.title = '显示设置（波段 / 伪彩色）';
+    gear.addEventListener('click', () => openRenderDialog(layer));
     const moveUp = document.createElement('button');
     moveUp.className = 'move';
     moveUp.textContent = '▲';
@@ -399,8 +408,112 @@ function renderLayers() {
       state.layers = state.layers.filter(item => item !== layer);
       renderLayers();
     });
-    row.append(eye, main, moveUp, moveDown, remove);
+    row.append(eye, main, moveUp, moveDown, gear, remove);
     list.appendChild(row);
+  }
+}
+
+// ---------- render (band / pseudocolor) settings ----------
+
+let renderDialogLayer = null;
+
+function buildBandOptions(select, count, descriptions, selected) {
+  select.innerHTML = '';
+  for (let band = 1; band <= Math.max(1, count); band += 1) {
+    const option = document.createElement('option');
+    const description = descriptions && descriptions[band - 1] ? descriptions[band - 1] : '';
+    option.value = String(band);
+    option.textContent = description ? `波段 ${band}（${description}）` : `波段 ${band}`;
+    if (band === selected) option.selected = true;
+    select.appendChild(option);
+  }
+}
+
+function syncRenderRows(mode) {
+  const rgb = mode === 'rgb';
+  const pseudo = mode === 'pseudocolor';
+  $('#render-rgb-row').hidden = !rgb;
+  $('#render-green-row').hidden = !rgb;
+  $('#render-blue-row').hidden = !rgb;
+  $('#render-gray-row').hidden = !(pseudo || mode === 'gray');
+  $('#render-ramp-row').hidden = !pseudo;
+}
+
+function openRenderDialog(layer) {
+  if (!layer || layer.kind !== 'raster') return;
+  renderDialogLayer = layer;
+  $('#render-title').textContent = layer.title || '';
+  const render = layer.render || {};
+  const mode = render.mode || 'auto';
+  const count = layer.bandCount || 3;
+  const descriptions = layer.bandDescriptions || [];
+  buildBandOptions($('#render-red'), count, descriptions, render.red || 1);
+  buildBandOptions($('#render-green'), count, descriptions, render.green || (count > 1 ? 2 : 1));
+  buildBandOptions($('#render-blue'), count, descriptions, render.blue || (count > 2 ? 3 : 1));
+  buildBandOptions($('#render-gray'), count, descriptions, render.gray || 1);
+  $('#render-mode').value = mode;
+  $('#render-ramp').value = render.ramp || 'terrain';
+  syncRenderRows(mode);
+  $('#render-modal').hidden = false;
+}
+
+function closeRenderDialog() {
+  renderDialogLayer = null;
+  $('#render-modal').hidden = true;
+}
+
+async function applyRenderConfig() {
+  const layer = renderDialogLayer;
+  if (!layer) return;
+  const mode = $('#render-mode').value;
+  const config = { mode };
+  if (mode === 'rgb') {
+    config.red = Number($('#render-red').value);
+    config.green = Number($('#render-green').value);
+    config.blue = Number($('#render-blue').value);
+  } else if (mode === 'pseudocolor') {
+    config.gray = Number($('#render-gray').value);
+    config.ramp = $('#render-ramp').value;
+  } else if (mode === 'gray') {
+    config.gray = Number($('#render-gray').value);
+  }
+  closeRenderDialog();
+  const renderJson = mode === 'auto' ? '' : JSON.stringify(config);
+  toast(`正在应用显示设置：${layer.title}`);
+  try {
+    const meta = await invoke('start_raster_tiles', { path: layer.path, render: renderJson });
+    if (!meta.ok) throw new Error(meta.error || '瓦片服务启动失败');
+    stopCogPolling(layer);
+    layer.tileUrl = meta.tile_url;
+    layer.baseUrl = meta.base_url;
+    layer.bounds = meta.bounds;
+    layer.maxZoom = meta.max_zoom;
+    layer.cogReady = meta.cog_ready === true;
+    layer.version = 0;
+    layer.bandCount = Number(meta.band_count) || layer.bandCount;
+    layer.bandDescriptions = Array.isArray(meta.band_descriptions) ? meta.band_descriptions : layer.bandDescriptions;
+    layer.render = meta.render || null;
+    postEarth({
+      type: 'geopilot:earth:raster',
+      kind: 'raster',
+      id: layer.id,
+      tileUrl: layer.tileUrl,
+      bounds: layer.bounds,
+      maxZoom: layer.maxZoom,
+      title: layer.title,
+      replace: true,
+      fly: false,
+    });
+    postEarth({ type: 'geopilot:earth:order', ids: state.layers.map(item => item.id) });
+    renderLayers();
+    if (!layer.cogReady) {
+      startCogPolling(layer);
+      toast(`${layer.title}：显示设置已更新，后台重建金字塔中`);
+    } else {
+      toast(`${layer.title}：显示设置已更新`);
+    }
+  } catch (error) {
+    toast(error?.message || String(error), 4000);
   }
 }
 
@@ -446,6 +559,13 @@ function initDragDrop() {
 $('#btn-root').addEventListener('click', addRoot);
 $('#btn-open').addEventListener('click', pickTif);
 $('#btn-refresh').addEventListener('click', () => { state.expanded.clear(); loadRoot(); });
+$('#render-mode').addEventListener('change', () => syncRenderRows($('#render-mode').value));
+$('#render-close').addEventListener('click', closeRenderDialog);
+$('#render-cancel').addEventListener('click', closeRenderDialog);
+$('#render-apply').addEventListener('click', applyRenderConfig);
+$('#render-modal').addEventListener('click', event => {
+  if (event.target === $('#render-modal')) closeRenderDialog();
+});
 $('#btn-clear-layers').addEventListener('click', () => {
   for (const layer of state.layers) {
     stopCogPolling(layer);

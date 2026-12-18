@@ -112,6 +112,47 @@
     }
     .layer-row .move:hover { color: var(--accent); }
     .layer-row .move:disabled { opacity: 0.3; cursor: default; }
+    .layer-row .gear {
+      border: 0; background: none; padding: 2px 4px; color: var(--faint);
+      cursor: pointer; font-size: 12px; flex: none;
+    }
+    .layer-row .gear:hover { color: var(--accent); }
+
+    #render-modal {
+      position: fixed; inset: 0; z-index: 200; display: flex;
+      align-items: center; justify-content: center;
+      background: rgba(15, 17, 21, 0.4);
+    }
+    #render-modal[hidden] { display: none; }
+    .render-card {
+      width: 320px; background: var(--panel); border-radius: 10px;
+      border: 1px solid var(--line); box-shadow: 0 12px 40px rgba(15,17,21,0.3);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .render-head {
+      display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+      border-bottom: 1px solid var(--line); font-weight: 600; font-size: 12px;
+    }
+    .render-head .render-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; font-size: 11px; }
+    .render-head button { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 13px; }
+    .render-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .render-body label { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+    .render-body label > span { width: 32px; flex: none; }
+    .render-body select {
+      flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 6px;
+      padding: 6px 8px; font-size: 11px; background: var(--panel-2); color: var(--text);
+      font-family: inherit;
+    }
+    .render-foot {
+      display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px;
+      border-top: 1px solid var(--line);
+    }
+    .render-foot button {
+      border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px;
+      font-size: 11px; background: var(--panel); color: var(--muted); cursor: pointer;
+      font-family: inherit;
+    }
+    .render-foot button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
 
     #toast {
       position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(10px);
@@ -143,6 +184,38 @@
         <div id="layer-list"></div>
       </div>
     </main>
+  </div>
+  <div id="render-modal" hidden>
+    <div class="render-card">
+      <div class="render-head">显示设置<span class="render-title" id="render-title"></span><button id="render-close" title="关闭">✕</button></div>
+      <div class="render-body">
+        <label><span>模式</span>
+          <select id="render-mode">
+            <option value="auto">自动（默认最佳波段）</option>
+            <option value="rgb">真彩色 / 假彩色（RGB 组合）</option>
+            <option value="pseudocolor">单波段伪彩色</option>
+            <option value="gray">单波段灰度</option>
+          </select>
+        </label>
+        <label id="render-rgb-row"><span>红</span><select id="render-red"></select></label>
+        <label id="render-green-row"><span>绿</span><select id="render-green"></select></label>
+        <label id="render-blue-row"><span>蓝</span><select id="render-blue"></select></label>
+        <label id="render-gray-row"><span>波段</span><select id="render-gray"></select></label>
+        <label id="render-ramp-row"><span>色带</span>
+          <select id="render-ramp">
+            <option value="terrain">地形（蓝-绿-黄-棕-白）</option>
+            <option value="rainbow">彩虹（蓝-青-绿-黄-红）</option>
+            <option value="viridis">Viridis（紫-蓝-绿-黄）</option>
+            <option value="heat">热力（黑-红-黄-白）</option>
+            <option value="gray">灰度</option>
+          </select>
+        </label>
+      </div>
+      <div class="render-foot">
+        <button id="render-cancel">取消</button>
+        <button id="render-apply" class="primary">应用</button>
+      </div>
+    </div>
   </div>
   <div id="toast"></div>
   <script src="app.js"></script>

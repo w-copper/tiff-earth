@@ -30,9 +30,25 @@ struct SourceInfo {
     std::vector<double> band_wavelengths;  // micrometers, NaN = unknown
 };
 
+// Display configuration for a raster layer, passed from the Tauri shell as
+// JSON (--render). mode: "auto" (current heuristic), "rgb" (true/false color
+// by band numbers), "gray" (single band duplicated) or "pseudocolor" (single
+// band mapped through a color ramp at tile render time).
+struct RenderConfig {
+    std::string mode = "auto";
+    int red = 0;    // 1-based band numbers, 0 = auto
+    int green = 0;
+    int blue = 0;
+    int gray = 0;
+    std::string ramp = "terrain";
+    double low_percentile = 2.0;
+    double high_percentile = 98.0;
+};
+
 class RasterTileService {
 public:
-    RasterTileService(const fs::path& source, const fs::path& cache_dir);
+    RasterTileService(const fs::path& source, const fs::path& cache_dir,
+                      const std::string& render_json = std::string());
     ~RasterTileService();
     RasterTileService(const RasterTileService&) = delete;
     RasterTileService& operator=(const RasterTileService&) = delete;
@@ -48,6 +64,7 @@ private:
 
     SourceInfo read_source() const;
     std::vector<int> pick_bands(const SourceInfo& info) const;
+    void parse_render(const std::string& render_json);
     std::vector<std::pair<double, double>> sample_geometry(int count) const;
     void compute_bounds();
     void build_pipeline();
@@ -66,6 +83,9 @@ private:
     fs::path quick_path_;
     std::string key_;
     SourceInfo info_;
+    RenderConfig render_;
+    std::string render_key_;
+    bool pseudocolor_ = false;
     std::vector<double> bounds_;       // WGS84 [minx, miny, maxx, maxy]
     std::vector<double> bounds_3857_;  // EPSG:3857 [minx, miny, maxx, maxy]
     double preview_ratio_ = 1.0;

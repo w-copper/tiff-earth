@@ -185,7 +185,9 @@ int serve(const std::map<std::string, std::string>& options) {
     GDALAllRegister();
     GDALSetCacheMax(128 * 1024 * 1024);
 
-    RasterTileService service(fs::path(source_arg->second), fs::path(cache_arg->second));
+    const auto render_arg = options.find("--render");
+    const std::string render_json = render_arg == options.end() ? std::string() : render_arg->second;
+    RasterTileService service(fs::path(source_arg->second), fs::path(cache_arg->second), render_json);
 
     httplib::Server server;
     server.set_default_headers({

@@ -179,18 +179,20 @@ fn prepare_sidecar_command(settings: &Settings, app: &AppHandle, exe: &Path) -> 
 }
 
 #[tauri::command]
-async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, String> {
+async fn start_raster_tiles(path: String, render: Option<String>, app: AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let source = PathBuf::from(&path);
         if !source.exists() {
             return Err(format!("文件不存在：{path}"));
         }
-        let key = source
+        let canonical = source
             .canonicalize()
             .unwrap_or(source.clone())
             .to_string_lossy()
             .to_string();
+        let render_text = render.unwrap_or_default();
+        let key = format!("{canonical}|{render_text}");
         {
             let servers = state.tile_servers.lock().map_err(|err| err.to_string())?;
             if let Some(existing) = servers.get(&key) {
@@ -209,6 +211,9 @@ async fn start_raster_tiles(path: String, app: AppHandle) -> Result<Value, Strin
             .arg("0")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !render_text.is_empty() {
+            command.arg("--render").arg(&render_text);
+        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("瓦片服务启动失败：{err}"))?;

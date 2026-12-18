@@ -215,28 +215,91 @@ int CPL_STDCALL map_translate_progress(double complete, const char* /*message*/,
     return TRUE;
 }
 
+struct RampStop {
+    double position;
+    unsigned char red;
+    unsigned char green;
+    unsigned char blue;
+};
+
+// Color ramps for pseudocolor rendering. 256-level lookup computed by linear
+// interpolation between the control points.
+void ramp_color(const std::string& ramp, unsigned char value, unsigned char out[3]) {
+    static const std::vector<RampStop> terrain = {
+        {0.00, 0, 0, 128},   {0.25, 0, 128, 0},   {0.50, 255, 255, 0},
+        {0.75, 139, 69, 19}, {1.00, 255, 255, 255},
+    };
+    static const std::vector<RampStop> rainbow = {
+        {0.00, 0, 0, 255},   {0.25, 0, 255, 255}, {0.50, 0, 255, 0},
+        {0.75, 255, 255, 0}, {1.00, 255, 0, 0},
+    };
+    static const std::vector<RampStop> heat = {
+        {0.00, 0, 0, 0}, {0.33, 255, 0, 0}, {0.66, 255, 255, 0}, {1.00, 255, 255, 255},
+    };
+    static const std::vector<RampStop> viridis = {
+        {0.00, 68, 1, 84},    {0.25, 59, 82, 139}, {0.50, 33, 145, 140},
+        {0.75, 94, 201, 98},  {1.00, 253, 231, 37},
+    };
+    const std::vector<RampStop>* stops = &terrain;
+    if (ramp == "rainbow") {
+        stops = &rainbow;
+    } else if (ramp == "heat") {
+        stops = &heat;
+    } else if (ramp == "viridis") {
+        stops = &viridis;
+    } else if (ramp == "gray") {
+        out[0] = value;
+        out[1] = value;
+        out[2] = value;
+        return;
+    }
+    const double position = static_cast<double>(value) / 255.0;
+    const auto& table = *stops;
+    for (size_t index = 1; index < table.size(); ++index) {
+        if (position <= table[index].position) {
+            const RampStop& low = table[index - 1];
+            const RampStop& high = table[index];
+            const double span = high.position - low.position;
+            const double fraction = span <= 0 ? 0.0 : (position - low.position) / span;
+            out[0] = static_cast<unsigned char>(std::lround(
+                low.red + (high.red - low.red) * fraction));
+            out[1] = static_cast<unsigned char>(std::lround(
+                low.green + (high.green - low.green) * fraction));
+            out[2] = static_cast<unsigned char>(std::lround(
+                low.blue + (high.blue - low.blue) * fraction));
+            return;
+        }
+    }
+    out[0] = table.back().red;
+    out[1] = table.back().green;
+    out[2] = table.back().blue;
+}
+
 }  // namespace
 
-RasterTileService::RasterTileService(const fs::path& source, const fs::path& cache_dir)
+RasterTileService::RasterTileService(const fs::path& source, const fs::path& cache_dir,
+                                     const std::string& render_json)
     : source_(fs::weakly_canonical(source)), cache_dir_(cache_dir.lexically_normal()) {
     std::error_code error;
     if (!fs::exists(source_, error)) {
         throw std::runtime_error("source does not exist: " + path_to_utf8(source_));
     }
     fs::create_directories(cache_dir_, error);
-    const auto size = static_cast<unsigned long long>(fs::file_size(source_, error));
-    const auto last_write = fs::last_write_time(source_, error);
-    const auto mtime_ns = static_cast<long long>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(last_write.time_since_epoch()).count());
-    key_ = cache_key(path_to_utf8(source_) + "|" + std::to_string(size) + "|" + std::to_string(mtime_ns));
-    dataset_dir_ = cache_dir_ / key_;
-    fs::create_directories(dataset_dir_, error);
-    preview_path_ = dataset_dir_ / "preview.cog.tif";
-    quick_path_ = dataset_dir_ / "preview-quick.tif";
     info_ = read_source();
     if (info_.crs_wkt.empty()) {
         throw std::runtime_error("raster has no CRS; cannot place it on Earth");
     }
+    parse_render(render_json);
+    const auto size = static_cast<unsigned long long>(fs::file_size(source_, error));
+    const auto last_write = fs::last_write_time(source_, error);
+    const auto mtime_ns = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(last_write.time_since_epoch()).count());
+    key_ = cache_key(path_to_utf8(source_) + "|" + std::to_string(size) + "|" + std::to_string(mtime_ns) +
+                     "|" + render_key_);
+    dataset_dir_ = cache_dir_ / key_;
+    fs::create_directories(dataset_dir_, error);
+    preview_path_ = dataset_dir_ / "preview.cog.tif";
+    quick_path_ = dataset_dir_ / "preview-quick.tif";
     compute_bounds();
     const int max_dimension = std::max(info_.width, info_.height);
     preview_ratio_ = std::min(1.0, static_cast<double>(kMaxPreviewDimension) / max_dimension);
@@ -451,6 +514,62 @@ void RasterTileService::build_pipeline() {
     }
 }
 
+void RasterTileService::parse_render(const std::string& render_json) {
+    if (render_json.empty()) {
+        render_key_ = "auto";
+        return;
+    }
+    nlohmann::json parsed = nlohmann::json::parse(render_json, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        render_key_ = "auto";
+        return;
+    }
+    if (parsed.contains("mode") && parsed["mode"].is_string()) {
+        render_.mode = ascii_lower(parsed["mode"].get<std::string>());
+    }
+    if (render_.mode != "rgb" && render_.mode != "gray" && render_.mode != "pseudocolor") {
+        render_.mode = "auto";
+    }
+    const auto read_int = [&parsed](const char* key) -> int {
+        if (parsed.contains(key) && parsed[key].is_number_integer()) {
+            return parsed[key].get<int>();
+        }
+        return 0;
+    };
+    const auto clamp_band = [this](int band) -> int {
+        if (band < 0) {
+            return 0;
+        }
+        if (band > info_.band_count) {
+            return info_.band_count;
+        }
+        return band;
+    };
+    render_.red = clamp_band(read_int("red"));
+    render_.green = clamp_band(read_int("green"));
+    render_.blue = clamp_band(read_int("blue"));
+    render_.gray = clamp_band(read_int("gray"));
+    if (parsed.contains("ramp") && parsed["ramp"].is_string()) {
+        render_.ramp = ascii_lower(parsed["ramp"].get<std::string>());
+    }
+    if (parsed.contains("stretch") && parsed["stretch"].is_array() && parsed["stretch"].size() == 2 &&
+        parsed["stretch"][0].is_number() && parsed["stretch"][1].is_number()) {
+        double low = parsed["stretch"][0].get<double>();
+        double high = parsed["stretch"][1].get<double>();
+        if (std::isfinite(low) && std::isfinite(high) && high > low) {
+            render_.low_percentile = std::max(0.0, std::min(49.0, low));
+            render_.high_percentile = std::max(51.0, std::min(100.0, high));
+        }
+    }
+    pseudocolor_ = render_.mode == "pseudocolor";
+    nlohmann::json canonical = {
+        {"mode", render_.mode},        {"red", render_.red},         {"green", render_.green},
+        {"blue", render_.blue},        {"gray", render_.gray},       {"ramp", render_.ramp},
+        {"low", render_.low_percentile}, {"high", render_.high_percentile},
+    };
+    render_key_ = canonical.dump();
+}
+
 // Mirrors tile_server.py::_prepare_preview via the GDALTranslate C API with the
 // exact argv that Python's TranslateOptions generates; writes target + ".tmp"
 // and renames atomically so a killed build never leaves a truncated COG.
@@ -467,8 +586,19 @@ void RasterTileService::build_cog(const fs::path& target, double out_ratio, int 
         throw std::runtime_error("cannot open raster: " + source_utf8);
     }
     try {
-        std::vector<int> indices = pick_bands(info_);
-        if (indices.size() == 1) {
+        std::vector<int> indices;
+        if (pseudocolor_) {
+            const int band = render_.gray > 0 ? render_.gray : 1;
+            indices = {std::max(0, std::min(info_.band_count, band) - 1)};
+        } else if (render_.mode == "gray") {
+            const int band = std::max(0, std::min(info_.band_count, render_.gray > 0 ? render_.gray : 1) - 1);
+            indices = {band, band, band};
+        } else if (render_.mode == "rgb" && render_.red > 0 && render_.green > 0 && render_.blue > 0) {
+            indices = {render_.red - 1, render_.green - 1, render_.blue - 1};
+        } else {
+            indices = pick_bands(info_);
+        }
+        if (!pseudocolor_ && indices.size() == 1) {
             indices = {indices[0], indices[0], indices[0]};
         }
         preview_bands_ = static_cast<int>(indices.size());
@@ -512,8 +642,8 @@ void RasterTileService::build_cog(const fs::path& target, double out_ratio, int 
             double low = 0.0;
             double high = 255.0;
             if (!values.empty()) {
-                low = percentile_sorted(values, 2.0);
-                high = percentile_sorted(values, 98.0);
+                low = percentile_sorted(values, render_.low_percentile);
+                high = percentile_sorted(values, render_.high_percentile);
             }
             if (high <= low) {
                 high = low + std::max(std::fabs(low) * 0.01, 1e-6);
@@ -667,8 +797,12 @@ std::string RasterTileService::render_tile_png(const fs::path& preview, double m
             const int bands = GDALGetRasterCount(warped);
             const int width = GDALGetRasterXSize(warped);
             const int height = GDALGetRasterYSize(warped);
-            if (bands < 3 || bands > 4 || width != kTileSize || height != kTileSize) {
+            const bool palette_output = pseudocolor_ && (bands == 1 || bands == 2);
+            if (!palette_output && (bands < 3 || bands > 4 || width != kTileSize || height != kTileSize)) {
                 throw std::runtime_error("unsupported tile band count: " + std::to_string(bands));
+            }
+            if (palette_output && (width != kTileSize || height != kTileSize)) {
+                throw std::runtime_error("unexpected pseudocolor tile size");
             }
             std::vector<unsigned char> interleaved(static_cast<size_t>(bands) * kTileSize * kTileSize);
             std::vector<int> band_map;
@@ -676,14 +810,21 @@ std::string RasterTileService::render_tile_png(const fs::path& preview, double m
                 band_map.push_back(band);
             }
             if (GDALDatasetRasterIO(warped, GF_Read, 0, 0, width, height, interleaved.data(), width, height,
-                                    GDT_Byte, bands, band_map.data(), 0, 0, 0) != CE_None) {
+                                    GDT_Byte, bands, band_map.data(), bands, bands * width, 1) != CE_None) {
                 throw std::runtime_error("failed to read warped tile");
             }
             std::vector<unsigned char> rgba(static_cast<size_t>(kTileSize) * kTileSize * 4);
             for (size_t pixel = 0; pixel < static_cast<size_t>(kTileSize) * kTileSize; ++pixel) {
                 unsigned char* out = &rgba[pixel * 4];
                 const unsigned char* in = &interleaved[pixel * static_cast<size_t>(bands)];
-                if (bands == 4) {
+                if (palette_output) {
+                    unsigned char rgb[3] = {0, 0, 0};
+                    ramp_color(render_.ramp, in[0], rgb);
+                    out[0] = rgb[0];
+                    out[1] = rgb[1];
+                    out[2] = rgb[2];
+                    out[3] = bands == 2 ? in[1] : 255;
+                } else if (bands == 4) {
                     out[0] = in[0];
                     out[1] = in[1];
                     out[2] = in[2];
@@ -726,8 +867,10 @@ std::string RasterTileService::png_from_rgba(const unsigned char* rgba, int widt
         GDALSetRasterColorInterpretation(GDALGetRasterBand(memory, 3), GCI_BlueBand);
         GDALSetRasterColorInterpretation(GDALGetRasterBand(memory, 4), GCI_AlphaBand);
         std::vector<int> band_map = {1, 2, 3, 4};
+        // Explicit pixel/line/band spacing: with all-zero spacings GDAL treats
+        // the buffer as band-sequential, which scrambles RGBA channels.
         if (GDALDatasetRasterIO(memory, GF_Write, 0, 0, width, height, const_cast<unsigned char*>(rgba),
-                                width, height, GDT_Byte, 4, band_map.data(), 0, 0, 0) != CE_None) {
+                                width, height, GDT_Byte, 4, band_map.data(), 4, width * 4, 1) != CE_None) {
             throw std::runtime_error("cannot write tile pixels");
         }
         static std::atomic<unsigned long long> counter{0};
@@ -795,6 +938,12 @@ std::string RasterTileService::metadata_json(int port) const {
     metadata["preview_width"] = std::max(1, static_cast<int>(std::lround(info_.width * preview_ratio_)));
     metadata["preview_height"] = std::max(1, static_cast<int>(std::lround(info_.height * preview_ratio_)));
     metadata["band_count"] = info_.band_count;
+    metadata["band_descriptions"] = info_.band_descriptions;
+    metadata["render"] = {
+        {"mode", render_.mode},  {"red", render_.red},        {"green", render_.green},
+        {"blue", render_.blue},  {"gray", render_.gray},      {"ramp", render_.ramp},
+        {"stretch", {render_.low_percentile, render_.high_percentile}},
+    };
     metadata["crs"] = info_.crs_wkt;
     metadata["quick_ready"] = phase == Phase::COG || phase == Phase::READY;
     metadata["cog_ready"] = phase == Phase::READY;
